@@ -8,7 +8,16 @@ builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
     {
-        policy.WithOrigins("https://site.fredcraft.online", "http://localhost:3000", "https://sites.google.com")
+        policy.SetIsOriginAllowed(origin =>
+              {
+                  if (string.IsNullOrWhiteSpace(origin)) return false;
+
+                  var uri = new Uri(origin);
+                  return uri.Host == "site.fredcraft.online"
+                      || uri.Host == "sites.google.com"
+                      || uri.Host.EndsWith(".googleusercontent.com")
+                      || (uri.Host == "localhost" && uri.Port == 3000);
+              })
               .AllowAnyHeader()
               .AllowAnyMethod();
     });
