@@ -25,7 +25,7 @@ app.MapPost("/test/post", (Message msg) =>
     return Results.Ok(new
     {
         status = "Recieved",
-        message = $"Message recieved from Client: '{msg.name}: {msg.message}'"
+        message = $"Message recieved from Client: '{msg.name}: {msg.message}' v2"
     });
 });
 
