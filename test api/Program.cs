@@ -38,10 +38,12 @@ app.MapPost("/test/post", (Message msg) =>
     });
 });
 
-app.MapPost("/status/check", (NullRequest ignore) => {
+app.MapPost("/status/check", () =>
+{
     return Results.Ok(new
     {
-        message = $"Server Online"
+        status = "Online",
+        message = "Server Online"
     });
 });
 
