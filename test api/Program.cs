@@ -52,4 +52,3 @@ app.Run();
 
 
 public record Message(string name, string message);
-private record NullRequest();
