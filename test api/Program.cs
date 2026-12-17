@@ -1,11 +1,9 @@
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
-using System.Text.Json;
+using System.Text;
+using System.Text.RegularExpressions;
 
 var builder = WebApplication.CreateBuilder(args);
-
-//builder.Services.AddAuthentication();
-//builder.Services.AddAuthorization();
 
 builder.Services.AddCors(options =>
 {
@@ -32,14 +30,84 @@ builder.Services.AddHttpClient("proxy", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd("FredCraftRelay/1.0");
 });
 
-// 32-byte (256-bit) key — replace with your own random 32 bytes for testing
+// 32-byte (256-bit) key — must match your frontend key
 byte[] aesKey = Convert.FromBase64String("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+
+string EncryptUrlToQuery(string rawUrl)
+{
+    byte[] plain = Encoding.UTF8.GetBytes(rawUrl);
+    byte[] nonce = RandomNumberGenerator.GetBytes(12);
+    byte[] cipher = new byte[plain.Length];
+    byte[] tag = new byte[16];
+
+    using var aes = new AesGcm(aesKey, tag.Length);
+    aes.Encrypt(nonce, plain, cipher, tag);
+
+    byte[] combined = new byte[cipher.Length + tag.Length];
+    Buffer.BlockCopy(cipher, 0, combined, 0, cipher.Length);
+    Buffer.BlockCopy(tag, 0, combined, cipher.Length, tag.Length);
+
+    return $"n={Uri.EscapeDataString(Convert.ToBase64String(nonce))}&d={Uri.EscapeDataString(Convert.ToBase64String(combined))}";
+}
+
+string RewriteCssUrls(string css, Uri baseUri)
+{
+    return Regex.Replace(css, @"url\(\s*(['""]?)(?!data:|blob:|javascript:|#)([^'""\)]+)\1\s*\)", match =>
+    {
+        string rawRef = match.Groups[2].Value.Trim();
+        if (!Uri.TryCreate(baseUri, rawRef, out var resolved) || (resolved.Scheme is not ("http" or "https")))
+            return match.Value;
+
+        return $"url(\"/pu?{EncryptUrlToQuery(resolved.ToString())}\")";
+    }, RegexOptions.IgnoreCase);
+}
+
+string RewriteHtml(string html, Uri baseUri)
+{
+    // Rewrite href and src attributes on elements
+    html = Regex.Replace(
+        html,
+        @"\b(href|src)\s*=\s*(['""])(?!data:|blob:|javascript:|mailto:|#)([^'""]+)\2",
+        match =>
+        {
+            string attr = match.Groups[1].Value;
+            string quote = match.Groups[2].Value;
+            string rawRef = match.Groups[3].Value.Trim();
+
+            if (!Uri.TryCreate(baseUri, rawRef, out var resolved) || (resolved.Scheme is not ("http" or "https")))
+                return match.Value;
+
+            return $"{attr}={quote}/pu?{EncryptUrlToQuery(resolved.ToString())}{quote}";
+        },
+        RegexOptions.IgnoreCase
+    );
+
+    // Rewrite inline style="...url(...)..."
+    html = Regex.Replace(
+        html,
+        @"\bstyle\s*=\s*(['""])([^'""]+)\1",
+        match =>
+        {
+            string quote = match.Groups[1].Value;
+            string styleBody = match.Groups[2].Value;
+            return $"style={quote}{RewriteCssUrls(styleBody, baseUri)}{quote}";
+        },
+        RegexOptions.IgnoreCase
+    );
+
+    // Rewrite <style> blocks
+    html = Regex.Replace(
+        html,
+        @"<style\b([^>]*)>(.*?)</style>",
+        match => $"<style{match.Groups[1].Value}>{RewriteCssUrls(match.Groups[2].Value, baseUri)}</style>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline
+    );
+
+    return html;
+}
 
 var app = builder.Build();
 app.UseCors();
-
-//app.UseAuthentication();
-//app.UseAuthorization();
 
 app.MapPost("/test/post", (Message msg) =>
 {
@@ -59,11 +127,42 @@ app.MapPost("/status/check", () =>
     });
 });
 
-app.MapGet("/p", async Task<IResult> (string? url, HttpContext httpContext, IHttpClientFactory clientFactory, CancellationToken ct) =>
+app.MapGet("/pu", async Task<IResult> (string? n, string? d, HttpContext httpContext, IHttpClientFactory clientFactory, CancellationToken ct) =>
 {
-    if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var targetUri))
+    if (string.IsNullOrWhiteSpace(n) || string.IsNullOrWhiteSpace(d))
     {
-        return Results.BadRequest(new { error = "Provide a valid absolute 'url' query parameter." });
+        return Results.BadRequest(new { error = "Missing encrypted URL parameters 'n' and 'd'." });
+    }
+
+    string targetUrl;
+    try
+    {
+        byte[] nonce = Convert.FromBase64String(n);
+        byte[] combined = Convert.FromBase64String(d);
+
+        const int tagSize = 16;
+        if (nonce.Length != 12 || combined.Length < tagSize)
+        {
+            return Results.BadRequest(new { error = "Invalid encrypted URL payload." });
+        }
+
+        int cipherLen = combined.Length - tagSize;
+        byte[] cipher = combined[..cipherLen];
+        byte[] tag = combined[cipherLen..];
+        byte[] plain = new byte[cipherLen];
+
+        using var aes = new AesGcm(aesKey, tagSize);
+        aes.Decrypt(nonce, cipher, tag, plain);
+        targetUrl = Encoding.UTF8.GetString(plain);
+    }
+    catch (Exception)
+    {
+        return Results.BadRequest(new { error = "Failed to decrypt target URL." });
+    }
+
+    if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out var targetUri))
+    {
+        return Results.BadRequest(new { error = "Decrypted value is not a valid absolute URL." });
     }
 
     if (targetUri.Scheme is not ("http" or "https"))
@@ -84,11 +183,27 @@ app.MapGet("/p", async Task<IResult> (string? url, HttpContext httpContext, IHtt
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
 
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-        var contentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
+        string mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "application/octet-stream";
+        string fullContentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
 
         httpContext.Response.StatusCode = (int)response.StatusCode;
-        return Results.Bytes(bytes, contentType: contentType);
+
+        if (mediaType == "text/html")
+        {
+            string html = await response.Content.ReadAsStringAsync(ct);
+            string rewritten = RewriteHtml(html, targetUri);
+            return Results.Text(rewritten, contentType: fullContentType, statusCode: (int)response.StatusCode);
+        }
+
+        if (mediaType == "text/css")
+        {
+            string css = await response.Content.ReadAsStringAsync(ct);
+            string rewrittenCss = RewriteCssUrls(css, targetUri);
+            return Results.Text(rewrittenCss, contentType: fullContentType, statusCode: (int)response.StatusCode);
+        }
+
+        byte[] bytes = await response.Content.ReadAsByteArrayAsync(ct);
+        return Results.Bytes(bytes, contentType: fullContentType);
     }
     catch (OperationCanceledException)
     {
@@ -97,60 +212,6 @@ app.MapGet("/p", async Task<IResult> (string? url, HttpContext httpContext, IHtt
     catch (HttpRequestException ex)
     {
         httpContext.Response.StatusCode = StatusCodes.Status502BadGateway;
-        return Results.Json(new { error = $"Upstream request failed: {ex.Message}" }, statusCode: StatusCodes.Status502BadGateway);
-    }
-});
-
-app.MapGet("/pe", async Task<IResult> (string? url, IHttpClientFactory clientFactory, CancellationToken ct) =>
-{
-    if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var targetUri))
-    {
-        return Results.BadRequest(new { error = "Provide a valid absolute 'url' query parameter." });
-    }
-
-    if (targetUri.Scheme is not ("http" or "https"))
-    {
-        return Results.BadRequest(new { error = "Only http and https URLs are supported." });
-    }
-
-    if (targetUri.IsLoopback)
-    {
-        return Results.BadRequest(new { error = "Loopback addresses are not allowed." });
-    }
-
-    var client = clientFactory.CreateClient("proxy");
-
-    try
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
-
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        byte[] plainBytes = await response.Content.ReadAsByteArrayAsync(ct);
-        string contentType = response.Content.Headers.ContentType?.MediaType ?? "text/plain";
-
-        byte[] nonce = RandomNumberGenerator.GetBytes(12);
-        byte[] tag = new byte[16];
-        byte[] cipherBytes = new byte[plainBytes.Length];
-
-        using var aesGcm = new AesGcm(aesKey, tag.Length);
-        aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag);
-
-        return Results.Json(new
-        {
-            statusCode = (int)response.StatusCode,
-            contentType,
-            nonce = Convert.ToBase64String(nonce),
-            tag = Convert.ToBase64String(tag),
-            ciphertext = Convert.ToBase64String(cipherBytes)
-        });
-    }
-    catch (OperationCanceledException)
-    {
-        return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
-    }
-    catch (HttpRequestException ex)
-    {
         return Results.Json(new { error = $"Upstream request failed: {ex.Message}" }, statusCode: StatusCodes.Status502BadGateway);
     }
 });
