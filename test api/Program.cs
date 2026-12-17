@@ -54,7 +54,7 @@ app.MapPost("/status/check", () =>
     });
 });
 
-app.MapGet("/p", async (string? url, IHttpClientFactory clientFactory, CancellationToken ct) =>
+app.MapGet("/p", async Task<IResult> (string? url, HttpContext httpContext, IHttpClientFactory clientFactory, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var targetUri))
     {
@@ -82,7 +82,8 @@ app.MapGet("/p", async (string? url, IHttpClientFactory clientFactory, Cancellat
         var bytes = await response.Content.ReadAsByteArrayAsync(ct);
         var contentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
 
-        return Results.Bytes(bytes, contentType: contentType, statusCode: (int)response.StatusCode);
+        httpContext.Response.StatusCode = (int)response.StatusCode;
+        return Results.Bytes(bytes, contentType: contentType);
     }
     catch (OperationCanceledException)
     {
@@ -90,7 +91,8 @@ app.MapGet("/p", async (string? url, IHttpClientFactory clientFactory, Cancellat
     }
     catch (HttpRequestException ex)
     {
-        return Results.BadGateway(new { error = $"Upstream request failed: {ex.Message}" });
+        httpContext.Response.StatusCode = StatusCodes.Status502BadGateway;
+        return Results.Json(new { error = $"Upstream request failed: {ex.Message}" }, statusCode: StatusCodes.Status502BadGateway);
     }
 });
 
