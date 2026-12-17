@@ -11,13 +11,18 @@ builder.Services.AddCors(options =>
     {
         policy.SetIsOriginAllowed(origin =>
               {
-                  if (string.IsNullOrWhiteSpace(origin)) return false;
+                  // Allow standalone local .html files (file:// sends Origin: "null" or omitted)
+                  if (string.IsNullOrWhiteSpace(origin) || origin == "null")
+                      return true;
 
-                  var uri = new Uri(origin);
+                  if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+                      return false;
+
                   return uri.Host == "site.fredcraft.online"
                       || uri.Host == "sites.google.com"
                       || uri.Host.EndsWith(".googleusercontent.com")
-                      || (uri.Host == "localhost" && uri.Port == 3000);
+                      || uri.Host == "localhost"
+                      || uri.Host == "127.0.0.1";
               })
               .AllowAnyHeader()
               .AllowAnyMethod();
@@ -58,13 +63,12 @@ string RewriteCssUrls(string css, Uri baseUri)
         if (!Uri.TryCreate(baseUri, rawRef, out var resolved) || (resolved.Scheme is not ("http" or "https")))
             return match.Value;
 
-        return $"url(\"/pu?{EncryptUrlToQuery(resolved.ToString())}\")";
+        return $"url(\"https://api.fredcraft.online/pu?{EncryptUrlToQuery(resolved.ToString())}\")";
     }, RegexOptions.IgnoreCase);
 }
 
 string RewriteHtml(string html, Uri baseUri)
 {
-    // Rewrite href and src attributes on elements
     html = Regex.Replace(
         html,
         @"\b(href|src)\s*=\s*(['""])(?!data:|blob:|javascript:|mailto:|#)([^'""]+)\2",
@@ -77,12 +81,11 @@ string RewriteHtml(string html, Uri baseUri)
             if (!Uri.TryCreate(baseUri, rawRef, out var resolved) || (resolved.Scheme is not ("http" or "https")))
                 return match.Value;
 
-            return $"{attr}={quote}/pu?{EncryptUrlToQuery(resolved.ToString())}{quote}";
+            return $"{attr}={quote}https://api.fredcraft.online/pu?{EncryptUrlToQuery(resolved.ToString())}{quote}";
         },
         RegexOptions.IgnoreCase
     );
 
-    // Rewrite inline style="...url(...)..."
     html = Regex.Replace(
         html,
         @"\bstyle\s*=\s*(['""])([^'""]+)\1",
@@ -95,7 +98,6 @@ string RewriteHtml(string html, Uri baseUri)
         RegexOptions.IgnoreCase
     );
 
-    // Rewrite <style> blocks
     html = Regex.Replace(
         html,
         @"<style\b([^>]*)>(.*?)</style>",
